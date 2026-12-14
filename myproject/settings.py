@@ -165,3 +165,66 @@ SECURE_CONTENT_TYPE_NOSNIFF = True
 SESSION_COOKIE_SECURE = True
 CSRF_COOKIE_SECURE = True
 
+
+# =====================================================================
+# Self-hosting overrides.
+#
+# These sit at the bottom deliberately: settings.py is a plain module,
+# so the last assignment wins and nothing above needs changing.
+#
+#  1. CSRF_TRUSTED_ORIGINS was hardcoded to the old hosting URL, so every
+#     POST was rejected on any other domain -- which broke "Save as
+#     Preset" on /builds/. Now driven by DJANGO_CSRF_TRUSTED_ORIGINS.
+#
+#  2. SECURE_PROXY_SSL_HEADER: behind a TLS-terminating proxy, Django
+#     sees plain HTTP and considers every request insecure. With
+#     SESSION_COOKIE_SECURE and CSRF_COOKIE_SECURE both True it would
+#     then refuse to send those cookies and CSRF would fail even with
+#     the right origins. This trusts the proxy's X-Forwarded-Proto.
+#
+#     Only safe while nothing can reach gunicorn except the proxy -- the
+#     container publishes no host port. Remove this line if port 8000 is
+#     ever exposed directly.
+#
+#  3. DJANGO_SQLITE_PATH moves the database off the image and onto a
+#     mounted volume. Left at BASE_DIR/db.sqlite3 it lives inside the
+#     image, so every rebuild resets it to the copy committed here and
+#     discards saved builds.
+#
+# All three fall back to the previous behaviour when their environment
+# variables are unset, so local development is unaffected.
+# =====================================================================
+
+import os as _os
+
+_csrf = _os.environ.get("DJANGO_CSRF_TRUSTED_ORIGINS", "").strip()
+if _csrf:
+    CSRF_TRUSTED_ORIGINS = [o.strip() for o in _csrf.split(",") if o.strip()]
+
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+USE_X_FORWARDED_HOST = True
+
+_sqlite_path = _os.environ.get("DJANGO_SQLITE_PATH", "").strip()
+if _sqlite_path and not _os.environ.get("DATABASE_URL"):
+    DATABASES["default"] = {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": _sqlite_path,
+        "OPTIONS": {
+            # WAL lets readers and a writer work at the same time, instead
+            # of SQLite locking the whole file on every write. Without it,
+            # two people saving a build at the same moment can get
+            # "database is locked". IMMEDIATE takes the write lock up front
+            # so Django retries cleanly rather than failing mid-transaction.
+            "timeout": 20,
+            "init_command": "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
+            "transaction_mode": "IMMEDIATE",
+        },
+    }
+
+# NOTE: deliberately NOT setting STORAGES / manifest static storage.
+# The repo's templates reference three static files that do not exist
+# (chatbot/style.css, img/empty.png, placeholder.jpg). Manifest storage
+# raises ValueError on a missing entry, which turns those harmless 404s
+# into a hard 500 on /builds/. The repo's STATICFILES_STORAGE line is
+# ignored by Django 5.2, which is why this never showed up on Railway.
+# Fix the three missing files first, then manifest storage is safe to add.
